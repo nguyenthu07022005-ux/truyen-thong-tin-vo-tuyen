@@ -1,0 +1,98 @@
+<!doctype html><html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Truyền chữ qua âm thanh</title>
+<style>:root{color-scheme:light dark}body{font:16px system-ui,sans-serif;max-width:700px;margin:auto;padding:12px}
+textarea,select,button{font:inherit;width:100%;box-sizing:border-box;margin:4px 0;padding:10px}
+pre{white-space:pre-wrap;word-break:break-all;font-size:12px}canvas{width:100%;height:110px}</style></head><body>
+<h3>Máy phát</h3>
+<textarea id="msg">Xin chào!</textarea>
+<select id="mod"><option>ASK</option><option selected>BFSK</option><option>DBPSK</option><option>DQPSK</option></select>
+<button id="send">Gửi</button><pre id="tx"></pre><canvas id="cv" width="1200" height="110"></canvas>
+<h3>Máy thu</h3><button id="listen">Bắt đầu nghe</button><p id="st">Sẵn sàng</p><pre id="rx"></pre>
+<script id="core">
+const FS=48000,NS=480,G=144,FC=3000,F0=2000,F1=3000,MODS=["ASK","BFSK","DBPSK","DQPSK"],PILOT=[1,0,1,0,1,0,1,0],MAX=200;
+const CL=9600,GAP=2400,N=32768;
+const CHIRP=Float64Array.from({length:CL},(_,i)=>{const t=i/FS;return Math.sin(2*Math.PI*(1000*t+10000*t*t))});
+const Gm=[[1,0,0,0,1,1,0],[0,1,0,0,1,0,1],[0,0,1,0,0,1,1],[0,0,0,1,1,1,1]],H=[[1,1,0,1,1,0,0],[1,0,1,1,0,1,0],[0,1,1,1,0,0,1]];
+const toBits=d=>[...d].flatMap(b=>[7,6,5,4,3,2,1,0].map(k=>b>>k&1));
+const toBytes=b=>Uint8Array.from({length:b.length/8},(_,i)=>b.slice(8*i,8*i+8).reduce((a,v)=>a*2+v,0));
+function crc(d){let c=0xFFFF;for(const b of d){c^=b<<8;for(let i=0;i<8;i++)c=(c&0x8000?(c<<1)^0x1021:c<<1)&0xFFFF}return [c>>8,c&255]}
+function encode(bits){const w=[];for(let i=0;i<bits.length;i+=4)w.push([0,1,2,3,4,5,6].map(j=>[0,1,2,3].reduce((s,k)=>s^(bits[i+k]&Gm[k][j]),0)));
+ return [0,1,2,3,4,5,6].flatMap(j=>w.map(r=>r[j]))}
+function decode(bits){const n=bits.length/7,out=[];let fixed=0;
+ for(let i=0;i<n;i++){const r=[0,1,2,3,4,5,6].map(j=>bits[j*n+i]);const s=H.map(h=>h.reduce((a,v,j)=>a^(v&r[j]),0));
+  if(s.some(v=>v)){r[[0,1,2,3,4,5,6].find(j=>H.every((h,k)=>h[j]==s[k]))]^=1;fixed++}out.push(...r.slice(0,4))}
+ return {bits:out,fixed}}
+function modulate(bits,mod){let sym;const P=Math.PI;
+ if(mod=="ASK")sym=[...PILOT,...bits].map(b=>[b,FC,-P/2]);
+ else if(mod=="BFSK")sym=bits.map(b=>[1,b?F1:F0,-P/2]);
+ else{let steps;if(mod=="DBPSK")steps=bits.map(b=>2*b);else{steps=[];for(let i=0;i<bits.length;i+=2)steps.push([[0,1],[3,2]][bits[i]][bits[i+1]||0])}
+  let p=0;sym=[0,...steps].map(s=>[1,FC,(p+=s)*P/2])}
+ const y=new Float32Array(sym.length*NS);
+ sym.forEach(([a,f,ph],k)=>{for(let i=0;i<NS;i++)y[k*NS+i]=a*Math.cos(2*P*f*i/FS+ph)});return y}
+const nSym=(n,m)=>({ASK:n+8,BFSK:n,DBPSK:n+1,DQPSK:Math.ceil(n/2)+1})[m];
+function demodulate(x,s,nbits,mod){
+ const corr=f=>Array.from({length:nSym(nbits,mod)},(_,k)=>{let re=0,im=0;for(let i=G;i<NS;i++){const v=x[s+k*NS+i],a=2*Math.PI*f*i/FS;re+=v*Math.cos(a);im-=v*Math.sin(a)}return [re,im]});
+ const abs=c=>Math.hypot(...c);
+ if(mod=="BFSK"){const a=corr(F0);return corr(F1).map((c,i)=>+(abs(c)>abs(a[i])))}
+ const c=corr(FC);
+ if(mod=="ASK"){const a=c.map(abs),thr=a.slice(0,8).reduce((p,v)=>p+v,0)/8;return a.slice(8).map(v=>+(v>thr))}
+ const d=c.slice(1).map(([r,i],k)=>[r*c[k][0]+i*c[k][1],i*c[k][0]-r*c[k][1]]);
+ if(mod=="DBPSK")return d.map(([r])=>+(r<0));
+ return d.flatMap(([r,i])=>[[0,0],[0,1],[1,1],[1,0]][(Math.round(Math.atan2(i,r)/(Math.PI/2))+4)%4]).slice(0,nbits)}
+const check=(m,n)=>((m*31+n)^0xA5)&255;
+function buildFrame(text,mod){const data=new TextEncoder().encode(text),n=data.length,m=MODS.indexOf(mod);
+ if(!n||n>MAX)throw Error(`Tin nhắn phải dài 1-${MAX} byte (hiện tại ${n})`);
+ const coded=encode(toBits([...data,...crc(data)]));
+ const parts=[14400,CHIRP,GAP,modulate(encode(toBits([m,n,check(m,n)])),"BFSK"),GAP,modulate(coded,mod),14400];
+ const sig=new Float32Array(parts.reduce((a,p)=>a+(p.length||p),0));let at=0;
+ for(const p of parts){if(p.length)sig.set(p.map(v=>.7*v),at);at+=p.length||p}
+ return {sig,data:toBits(data),coded}}
+function fft(re,im,inv){const n=re.length;
+ for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;if(i<j){[re[i],re[j]]=[re[j],re[i]];[im[i],im[j]]=[im[j],im[i]]}}
+ for(let l=2;l<=n;l*=2){const a=(inv?2:-2)*Math.PI/l,wr=Math.cos(a),wi=Math.sin(a);
+  for(let i=0;i<n;i+=l){let cr=1,ci=0;for(let k=i;k<i+l/2;k++){const q=k+l/2,r=re[q]*cr-im[q]*ci,s=re[q]*ci+im[q]*cr;
+   re[q]=re[k]-r;im[q]=im[k]-s;re[k]+=r;im[k]+=s;[cr,ci]=[cr*wr-ci*wi,cr*wi+ci*wr]}}}}
+const Cr=new Float64Array(N),Ci=new Float64Array(N);Cr.set(CHIRP);fft(Cr,Ci);
+const newScan=()=>({pos:0,best:0.2,at:-1});
+function scan(x,st){const step=N-CL+1;
+ while(st.pos<x.length-CL){const re=new Float64Array(N),im=new Float64Array(N),part=x.subarray(st.pos,st.pos+N);re.set(part);fft(re,im);
+  for(let i=0;i<N;i++){const a=re[i],b=im[i];re[i]=a*Cr[i]+b*Ci[i];im[i]=b*Cr[i]-a*Ci[i]}fft(re,im,true);
+  let e=0;for(let i=0;i<CL;i++)e+=x[st.pos+i]**2;
+  const end=Math.min(step,x.length-CL-st.pos);
+  for(let i=0;i<end;i++){const p=st.pos+i,score=Math.abs(re[i]/N)/Math.sqrt(Math.max(e,1e-3)*CL/2);
+   if(score>st.best){st.best=score;st.at=p}e+=x[p+CL]**2-x[p]**2}
+  if(end<step){st.pos+=end;break}st.pos+=step}}
+function receive(x,st){scan(x,st);if(st.at<0)return null;
+ let s=st.at+CL+GAP;if(x.length<s+42*NS)return null;
+ const [m,n,ck]=toBytes(decode(demodulate(x,s,42,"BFSK")).bits);
+ if(m>3||!n||n>MAX||ck!=check(m,n))return null;
+ const mod=MODS[m],nbits=(n+2)*14;s+=42*NS+GAP;if(x.length<s+nSym(nbits,mod)*NS)return null;
+ const coded=demodulate(x,s,nbits,mod),d=decode(coded),raw=toBytes(d.bits),data=raw.slice(0,n),c=crc(data);
+ return {mod,coded,data:toBits(data),fixed:d.fixed,ok:c[0]==raw[n]&&c[1]==raw[n+1],text:new TextDecoder().decode(data)}}
+</script>
+<script>
+const $=id=>document.getElementById(id),fmt=(b,g)=>b.join("").match(new RegExp(`.{1,${g}}`,"g")).join(" ");
+let ctx,mic,node,src,chunks=[],timer,state;
+const audio=()=>{ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();ctx.resume();return ctx};
+$("send").onclick=()=>{try{const mod=$("mod").value,f=buildFrame($("msg").value,mod),a=audio();
+ $("tx").textContent=`Bit dữ liệu:\n${fmt(f.data,8)}\n\nBit đem điều chế (CRC + Hamming + ghép xen):\n${fmt(f.coded,7)}`;
+ const y=modulate(f.coded.slice(0,mod=="DQPSK"?32:16),mod).subarray(mod=="ASK"?8*NS:mod=="BFSK"?0:NS),g=$("cv").getContext("2d");
+ g.clearRect(0,0,1200,110);g.strokeStyle="#38f";g.beginPath();for(let i=0;i<1200;i++)g.lineTo(i,55-45*y[Math.floor(i*y.length/1200)]);g.stroke();
+ const buf=a.createBuffer(1,f.sig.length,FS);buf.getChannelData(0).set(f.sig);const s=a.createBufferSource();s.buffer=buf;s.connect(a.destination);s.start();
+}catch(e){$("tx").textContent=e.message}};
+function stop(msg){clearInterval(timer);node.disconnect();src.disconnect();mic.getTracks().forEach(t=>t.stop());mic=null;$("listen").textContent="Bắt đầu nghe";$("st").textContent=msg}
+function poll(){const rate=ctx.sampleRate,raw=new Float32Array(chunks.length*4096);chunks.forEach((c,i)=>raw.set(c,i*4096));
+ const x=new Float32Array(Math.floor(raw.length*FS/rate));
+ for(let i=0;i<x.length;i++){const p=i*rate/FS,k=Math.floor(p);x[i]=raw[k]+((raw[k+1]||0)-raw[k])*(p-k)}
+ const r=receive(x,state);
+ if(!r){if(x.length>60*FS)stop("Hết 60 giây, chưa nhận được. Hãy thử lại");return}
+ $("rx").textContent=`Điều chế: ${r.mod}\nBit thu được:\n${fmt(r.coded,7)}\n\nSố từ mã được sửa: ${r.fixed}\nBit sau giải mã:\n${fmt(r.data,8)}\n\nTIN NHẮN: ${r.text}`;
+ stop(r.ok?"Nhận ĐÚNG (CRC khớp)":"Nhận LỖI (CRC sai), hãy gửi lại")}
+$("listen").onclick=async()=>{if(mic)return stop("Đã dừng");
+ try{const a=audio();mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  chunks=[];state=newScan();src=a.createMediaStreamSource(mic);node=a.createScriptProcessor(4096,1,1);
+  node.onaudioprocess=e=>chunks.push(e.inputBuffer.getChannelData(0).slice());src.connect(node);node.connect(a.destination);
+  timer=setInterval(poll,1000);$("listen").textContent="Dừng nghe";$("st").textContent="Đang nghe..."}
+ catch(e){$("st").textContent="Không mở được micro (cần HTTPS và quyền micro): "+e.message}};
+</script></body></html>
