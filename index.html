@@ -5,12 +5,12 @@
 textarea,select,button{font:inherit;width:100%;box-sizing:border-box;margin:4px 0;padding:10px}
 pre{white-space:pre-wrap;word-break:break-all;font-size:12px}canvas{width:100%;height:110px}</style></head><body>
 <h3>Máy phát</h3>
-<textarea id="msg">Xin chào!</textarea>
-<select id="mod"><option>ASK</option><option selected>BFSK</option><option>DBPSK</option><option>DQPSK</option></select>
+<textarea id="msg" autocapitalize="off" autocorrect="off" spellcheck="false">Xin chào!</textarea>
+<select id="mod"><option>ASK</option><option selected>BFSK</option><option>DBPSK</option><option>DQPSK</option><option>QPSK</option><option>8PSK</option><option>16QAM</option></select>
 <button id="send">Gửi</button><pre id="tx"></pre><canvas id="cv" width="1200" height="110"></canvas>
 <h3>Máy thu</h3><button id="listen">Bắt đầu nghe</button><p id="st">Sẵn sàng</p><pre id="rx"></pre>
 <script id="core">
-const FS=48000,NS=480,G=144,FC=3000,F0=2000,F1=3000,MODS=["ASK","BFSK","DBPSK","DQPSK"],PILOT=[1,0,1,0,1,0,1,0],MAX=200;
+const FS=48000,NS=480,G=144,FC=3000,F0=2000,F1=3000,MODS=["ASK","BFSK","DBPSK","DQPSK","QPSK","8PSK","16QAM"],PILOT=[1,0,1,0,1,0,1,0],MAX=200;
 const CL=9600,GAP=2400,N=32768;
 const CHIRP=Float64Array.from({length:CL},(_,i)=>{const t=i/FS;return Math.sin(2*Math.PI*(1000*t+10000*t*t))});
 const Gm=[[1,0,0,0,1,1,0],[0,1,0,0,1,0,1],[0,0,1,0,0,1,1],[0,0,0,1,1,1,1]],H=[[1,1,0,1,1,0,0],[1,0,1,1,0,1,0],[0,1,1,1,0,0,1]];
@@ -23,20 +23,33 @@ function decode(bits){const n=bits.length/7,out=[];let fixed=0;
  for(let i=0;i<n;i++){const r=[0,1,2,3,4,5,6].map(j=>bits[j*n+i]);const s=H.map(h=>h.reduce((a,v,j)=>a^(v&r[j]),0));
   if(s.some(v=>v)){r[[0,1,2,3,4,5,6].find(j=>H.every((h,k)=>h[j]==s[k]))]^=1;fixed++}out.push(...r.slice(0,4))}
  return {bits:out,fixed}}
+const BPS={QPSK:2,"8PSK":3,"16QAM":4},CONST={QPSK:[],"8PSK":[],"16QAM":[]};
+for(const [m,M,off] of [["QPSK",4,Math.PI/4],["8PSK",8,0]])for(let k=0;k<M;k++){const a=2*Math.PI*k/M+off;CONST[m][k^(k>>1)]=[Math.cos(a),Math.sin(a)]}
+for(let a=0;a<4;a++)for(let b=0;b<4;b++)CONST["16QAM"][(a^(a>>1))*4+(b^(b>>1))]=[(2*a-3)/Math.sqrt(18),(2*b-3)/Math.sqrt(18)];
 function modulate(bits,mod){let sym;const P=Math.PI;
  if(mod=="ASK")sym=[...PILOT,...bits].map(b=>[b,FC,-P/2]);
  else if(mod=="BFSK")sym=bits.map(b=>[1,b?F1:F0,-P/2]);
+ else if(BPS[mod]){const k=BPS[mod],d=[];for(let i=0;i<bits.length;i+=k){let v=0;for(let j=0;j<k;j++)v=v*2+(bits[i+j]||0);d.push(CONST[mod][v])}
+  const all=[];for(let i=0;i<d.length;i+=8)all.push([1,0],...d.slice(i,i+8));all.push([1,0]);
+  sym=all.map(([re,im])=>[Math.hypot(re,im),FC,Math.atan2(im,re)])}
  else{let steps;if(mod=="DBPSK")steps=bits.map(b=>2*b);else{steps=[];for(let i=0;i<bits.length;i+=2)steps.push([[0,1],[3,2]][bits[i]][bits[i+1]||0])}
   let p=0;sym=[0,...steps].map(s=>[1,FC,(p+=s)*P/2])}
  const y=new Float32Array(sym.length*NS);
  sym.forEach(([a,f,ph],k)=>{for(let i=0;i<NS;i++)y[k*NS+i]=a*Math.cos(2*P*f*i/FS+ph)});return y}
-const nSym=(n,m)=>({ASK:n+8,BFSK:n,DBPSK:n+1,DQPSK:Math.ceil(n/2)+1})[m];
+const nSym=(n,m)=>BPS[m]?Math.ceil(n/BPS[m])+Math.ceil(Math.ceil(n/BPS[m])/8)+1:({ASK:n+8,BFSK:n,DBPSK:n+1,DQPSK:Math.ceil(n/2)+1})[m];
 function demodulate(x,s,nbits,mod){
  const corr=f=>Array.from({length:nSym(nbits,mod)},(_,k)=>{let re=0,im=0;for(let i=G;i<NS;i++){const v=x[s+k*NS+i],a=2*Math.PI*f*i/FS;re+=v*Math.cos(a);im-=v*Math.sin(a)}return [re,im]});
  const abs=c=>Math.hypot(...c);
  if(mod=="BFSK"){const a=corr(F0);return corr(F1).map((c,i)=>+(abs(c)>abs(a[i])))}
  const c=corr(FC);
  if(mod=="ASK"){const a=c.map(abs),thr=a.slice(0,8).reduce((p,v)=>p+v,0)/8;return a.slice(8).map(v=>+(v>thr))}
+ if(BPS[mod]){const L=c.length,out=[],k=BPS[mod];
+  for(let i=0;i<L;i++){if(i%9==0||i==L-1)continue;
+   const p=i-i%9,q=Math.min(p+9,L-1),t=(i-p)/(q-p),hr=c[p][0]+t*(c[q][0]-c[p][0]),hi=c[p][1]+t*(c[q][1]-c[p][1]),g=hr*hr+hi*hi;
+   const re=(c[i][0]*hr+c[i][1]*hi)/g,im=(c[i][1]*hr-c[i][0]*hi)/g;
+   let v=0,best=1e9;CONST[mod].forEach(([a,b],j)=>{const e=(re-a)**2+(im-b)**2;if(e<best){best=e;v=j}});
+   for(let s=k-1;s>=0;s--)out.push(v>>s&1)}
+  return out.slice(0,nbits)}
  const d=c.slice(1).map(([r,i],k)=>[r*c[k][0]+i*c[k][1],i*c[k][0]-r*c[k][1]]);
  if(mod=="DBPSK")return d.map(([r])=>+(r<0));
  return d.flatMap(([r,i])=>[[0,0],[0,1],[1,1],[1,0]][(Math.round(Math.atan2(i,r)/(Math.PI/2))+4)%4]).slice(0,nbits)}
@@ -66,7 +79,7 @@ function scan(x,st){const step=N-CL+1;
 function receive(x,st){scan(x,st);if(st.at<0)return null;
  let s=st.at+CL+GAP;if(x.length<s+42*NS)return null;
  const [m,n,ck]=toBytes(decode(demodulate(x,s,42,"BFSK")).bits);
- if(m>3||!n||n>MAX||ck!=check(m,n))return null;
+ if(m>=MODS.length||!n||n>MAX||ck!=check(m,n))return null;
  const mod=MODS[m],nbits=(n+2)*14;s+=42*NS+GAP;if(x.length<s+nSym(nbits,mod)*NS)return null;
  const coded=demodulate(x,s,nbits,mod),d=decode(coded),raw=toBytes(d.bits),data=raw.slice(0,n),c=crc(data);
  return {mod,coded,data:toBits(data),fixed:d.fixed,ok:c[0]==raw[n]&&c[1]==raw[n+1],text:new TextDecoder().decode(data)}}
@@ -77,7 +90,7 @@ let ctx,mic,node,src,chunks=[],timer,state;
 const audio=()=>{ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();ctx.resume();return ctx};
 $("send").onclick=()=>{try{const mod=$("mod").value,f=buildFrame($("msg").value,mod),a=audio();
  $("tx").textContent=`Bit dữ liệu:\n${fmt(f.data,8)}\n\nBit đem điều chế (CRC + Hamming + ghép xen):\n${fmt(f.coded,7)}`;
- const y=modulate(f.coded.slice(0,mod=="DQPSK"?32:16),mod).subarray(mod=="ASK"?8*NS:mod=="BFSK"?0:NS),g=$("cv").getContext("2d");
+ const y=modulate(f.coded.slice(0,BPS[mod]?8*BPS[mod]:mod=="DQPSK"?32:16),mod).subarray(mod=="ASK"?8*NS:mod=="BFSK"?0:NS,BPS[mod]?9*NS:undefined),g=$("cv").getContext("2d");
  g.clearRect(0,0,1200,110);g.strokeStyle="#38f";g.beginPath();for(let i=0;i<1200;i++)g.lineTo(i,55-45*y[Math.floor(i*y.length/1200)]);g.stroke();
  const buf=a.createBuffer(1,f.sig.length,FS);buf.getChannelData(0).set(f.sig);const s=a.createBufferSource();s.buffer=buf;s.connect(a.destination);s.start();
 }catch(e){$("tx").textContent=e.message}};
